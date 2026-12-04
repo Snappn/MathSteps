@@ -525,6 +525,36 @@ function finalizeQuadraticRoots(A, B, C, v, collected) {
     return finalizeRoots(collected, v);
 }
 
+// No general algebraic formula exists for degree 5+ (Abel-Ruffini theorem), and not every
+// cubic/quartic has a rational root — both are real math limits, not missing code. This
+// numerical fallback (scan for sign changes, then bisect) still finds the real roots; it's
+// just an approximation instead of an exact factorization.
+function findRealRootsNumerically(coeffs) {
+    function f(x) { return evalPolyCoeffs(coeffs, x); }
+    const lo = -200, hi = 200, steps = 4000;
+    const dx = (hi - lo) / steps;
+    const roots = [];
+    let prevX = lo, prevY = f(lo);
+    for (let i = 1; i <= steps; i++) {
+        const x = lo + i * dx;
+        const y = f(x);
+        if (prevY === 0) roots.push(prevX);
+        else if (prevY * y < 0) {
+            let a = prevX, b = x, fa = prevY;
+            for (let iter = 0; iter < 60; iter++) {
+                const mid = (a + b) / 2, fm = f(mid);
+                if (Math.abs(fm) < 1e-12) { a = b = mid; break; }
+                if (fa * fm < 0) b = mid; else { a = mid; fa = fm; }
+            }
+            roots.push(clean((a + b) / 2));
+        }
+        prevX = x; prevY = y;
+    }
+    const unique = [];
+    roots.forEach(function (r) { if (!unique.some(function (u) { return Math.abs(u - r) < 1e-4; })) unique.push(r); });
+    return unique;
+}
+
 function solvePolynomialZero(coeffsIn, v, collected) {
     collected = collected || [];
     const coeffs = trimLeadingZeros(coeffsIn);
@@ -540,60 +570,86 @@ function solvePolynomialZero(coeffsIn, v, collected) {
     }
     if (deg === 2) return finalizeQuadraticRoots(coeffs[2], coeffs[1], coeffs[0], v, collected);
 
-    if (!coeffs.every(function (c) { return Number.isInteger(c); })) {
-        return "A degree-" + deg + " equation needs whole-number coefficients for this solver.";
-    }
-
     if (clean(coeffs[0]) === 0) {
         addRaw("Factor out " + v, v + " × (a degree-" + (deg - 1) + " factor) = 0");
         collected.push(0);
         return solvePolynomialZero(coeffs.slice(1), v, collected);
     }
 
-    const pFactors = wholeFactorsOf(coeffs[0]), qFactors = wholeFactorsOf(coeffs[deg]);
-    const candidates = [];
-    pFactors.forEach(function (p) { qFactors.forEach(function (q) { candidates.push(p / q, -p / q); }); });
-    const unique = Array.from(new Set(candidates.map(function (c) { return clean(c); })));
-    const root = unique.find(function (c) { return Math.abs(evalPolyCoeffs(coeffs, c)) < 1e-6; });
-
-    if (root === undefined) {
-        if (collected.length > 0) {
-            return finalizeRoots(collected, v) + "  (plus a degree-" + deg + " factor this solver couldn't find a nice root for)";
-        }
-        return "No whole-number or simple-fraction root found; this solver doesn't go further for degree " + deg + ".";
+    const allWhole = coeffs.every(function (c) { return Number.isInteger(c); });
+    let root;
+    if (allWhole) {
+        const pFactors = wholeFactorsOf(coeffs[0]), qFactors = wholeFactorsOf(coeffs[deg]);
+        const candidates = [];
+        pFactors.forEach(function (p) { qFactors.forEach(function (q) { candidates.push(p / q, -p / q); }); });
+        const unique = Array.from(new Set(candidates.map(function (c) { return clean(c); })));
+        root = unique.find(function (c) { return Math.abs(evalPolyCoeffs(coeffs, c)) < 1e-6; });
     }
 
-    addRaw("Try a rational root (rational root theorem)", v + " = " + root + " works");
-    collected.push(root);
-    const quotient = syntheticDivide(coeffs, root);
-    addRaw("Divide out (" + v + (root >= 0 ? " - " + root : " + " + (-root)) + ")", polyFromCoeffs(quotient, v) + " = 0");
-    return solvePolynomialZero(quotient, v, collected);
+    if (root !== undefined) {
+        addRaw("Try a rational root (rational root theorem)", v + " = " + root + " works");
+        collected.push(root);
+        const quotient = syntheticDivide(coeffs, root);
+        addRaw("Divide out (" + v + (root >= 0 ? " - " + root : " + " + (-root)) + ")", polyFromCoeffs(quotient, v) + " = 0");
+        return solvePolynomialZero(quotient, v, collected);
+    }
+
+    const numericRoots = findRealRootsNumerically(coeffs);
+    if (numericRoots.length === 0) {
+        if (collected.length > 0) return finalizeRoots(collected, v) + "  (no further real roots found in the remaining degree-" + deg + " factor)";
+        return "No real roots found for this degree-" + deg + " equation.";
+    }
+    addRaw("No whole-number/fraction root — searching numerically", numericRoots.length + " real root(s) found: " + numericRoots.join(", "));
+    numericRoots.forEach(function (r) { collected.push(r); });
+    return finalizeRoots(collected, v) + "  (numeric — this doesn't factor into exact whole/simple-fraction pieces)";
 }
 
-// ---------- Basic trig equations: sin(v) = k, cos(v) = k, tan(v) = k ----------
+// ---------- Basic trig equations: sin(expr) = k, cos(expr) = k, tan(expr) = k, ----------
+// where expr is linear in exactly one variable (v itself, or something like 2v+1).
 
-function solveTrigEquation(func, v, k, mathText) {
+function solveTrigEquation(func, argText, k, mathText) {
     addRaw("The equation", mathText);
-    const inverse = { sin: Math.asin, cos: Math.acos, tan: Math.atan }[func];
+
+    const argPoly = toPoly(parseTokens(insertImplicitMul(tokenizeMath(argText))));
+    const argVars = polyVars(argPoly);
+    if (argVars.length !== 1) {
+        return "This solver handles " + func + "(...) with exactly one letter inside (like " + func + "(x) or " + func + "(2x+1)), not "
+            + (argVars.length === 0 ? "a plain number" : argVars.join(", ")) + ".";
+    }
+    const v = argVars[0];
+    const degV = argPoly.reduce(function (m, t) { return Math.max(m, t.powers[v] || 0); }, 0);
+    if (degV > 1) return "The inside of " + func + "(...) needs to be linear in " + v + " (like " + v + " or 2" + v + " + 1), not " + v + "^" + degV + ".";
+
+    const a = argPoly.filter(function (t) { return t.powers[v] === 1; }).reduce(function (s, t) { return s + t.coef; }, 0);
+    const b = argPoly.filter(function (t) { return !t.powers[v]; }).reduce(function (s, t) { return s + t.coef; }, 0);
+    const compound = !(a === 1 && b === 0);
 
     if ((func === "sin" || func === "cos") && Math.abs(k) > 1) {
-        return func + "(" + v + ") can never be " + k + " — " + func + " only ranges from -1 to 1.";
+        return func + "(...) can never be " + k + " — " + func + " only ranges from -1 to 1.";
     }
-
+    const inverse = { sin: Math.asin, cos: Math.acos, tan: Math.atan }[func];
     const principalRad = inverse(k);
-    if (principalRad === undefined || Number.isNaN(principalRad)) return func + "(" + v + ") = " + k + " has no real solution.";
+    if (principalRad === undefined || Number.isNaN(principalRad)) return func + "(...) = " + k + " has no real solution.";
     const principalDeg = clean(principalRad * 180 / Math.PI);
 
-    addRaw("Take the inverse " + func, v + " = " + func + "⁻¹(" + k + ")");
-    addRaw("Principal value", v + " ≈ " + principalDeg + "°  (" + clean(principalRad) + " radians)");
+    const argShown = argPoly.length ? polyToString(argPoly) : "0";
+    if (compound) addRaw("Let u = " + argShown, "solve " + func + "(u) = " + k + " first");
+    addRaw("Take the inverse " + func, (compound ? "u" : v) + " = " + func + "⁻¹(" + k + ")  ≈  " + principalDeg + "°");
 
-    let general;
-    if (func === "sin") general = v + " = " + principalDeg + "° + 360°n   or   " + v + " = " + clean(180 - principalDeg) + "° + 360°n";
-    else if (func === "cos") general = v + " = ±" + principalDeg + "° + 360°n";
-    else general = v + " = " + principalDeg + "° + 180°n";
-    addRaw("General solution (n = any integer)", general);
+    function branchFor(uDeg, period) {
+        const vVal = clean((uDeg - b) / a);
+        const periodV = clean(Math.abs(period / a));
+        return v + " = " + vVal + "° + " + periodV + "°n";
+    }
 
-    return v + " ≈ " + principalDeg + "° (" + clean(principalRad) + " rad).  General solution: " + general;
+    let results;
+    if (func === "sin") results = [branchFor(principalDeg, 360), branchFor(clean(180 - principalDeg), 360)];
+    else if (func === "cos") results = [branchFor(principalDeg, 360), branchFor(-principalDeg, 360)];
+    else results = [branchFor(principalDeg, 180)];
+    results = Array.from(new Set(results));
+
+    addRaw("General solution (n = any integer)", results.join("   or   "));
+    return "Principal: " + v + " ≈ " + clean((principalDeg - b) / a) + "°.  General solution: " + results.join("   or   ");
 }
 
 // ---------- "Solve for <v>" (any number of other variables, v to the 1st or 2nd power) ----------
@@ -618,19 +674,25 @@ function solveForVariable(leftPoly, rightPoly, v) {
         return "After " + v + " cancels, this is left: 0 = " + polyToString(diff) + ".";
     }
 
-    const crossTerm = diff.find(function (t) {
-        if (!t.powers[v]) return false;
+    // A term where v^2 or higher multiplies another letter needs a symbolic square root of a
+    // multivariate expression, which doesn't always exist in closed form - a real math limit.
+    const highCrossTerm = diff.find(function (t) {
+        if ((t.powers[v] || 0) < 2) return false;
         return Object.keys(t.powers).some(function (k) { return k !== v && t.powers[k]; });
     });
-    if (crossTerm) {
-        const other = Object.keys(crossTerm.powers).find(function (k) { return k !== v; });
-        return "This solver doesn't handle a term where " + v + " multiplies " + other + " together.";
+    if (highCrossTerm) {
+        const other = Object.keys(highCrossTerm.powers).find(function (k) { return k !== v; });
+        return "This solver doesn't handle " + v + "² or higher multiplied together with " + other + " (that needs a symbolic square root that doesn't always exist).";
     }
 
     addRaw("Move everything to one side", polyToString(diff) + " = 0");
 
     if (maxDeg >= 3) {
-        if (maxDeg > 4) return "This solver handles up to degree 4, not degree " + maxDeg + ".";
+        const anyCross = diff.some(function (t) {
+            if (!t.powers[v]) return false;
+            return Object.keys(t.powers).some(function (k) { return k !== v && t.powers[k]; });
+        });
+        if (anyCross) return "This solver doesn't handle a degree-" + maxDeg + " equation where " + v + " is multiplied together with another letter.";
         const coeffs = [];
         for (let p = 0; p <= maxDeg; p++) {
             coeffs.push(diff.filter(function (t) { return (t.powers[v] || 0) === p; }).reduce(function (s, t) { return s + t.coef; }, 0));
@@ -639,21 +701,44 @@ function solveForVariable(leftPoly, rightPoly, v) {
     }
 
     if (maxDeg === 2) {
+        const anyCross = diff.some(function (t) {
+            if (!t.powers[v]) return false;
+            return Object.keys(t.powers).some(function (k) { return k !== v && t.powers[k]; });
+        });
+        if (anyCross) return "This solver doesn't handle a squared equation where " + v + " is multiplied together with another letter.";
         const A = diff.filter(function (t) { return t.powers[v] === 2; }).reduce(function (s, t) { return s + t.coef; }, 0);
         const B = diff.filter(function (t) { return t.powers[v] === 1; }).reduce(function (s, t) { return s + t.coef; }, 0);
         const C = diff.filter(function (t) { return !t.powers[v]; }).reduce(function (s, t) { return s + t.coef; }, 0);
         return solveQuadraticZero(A, B, C, v);
     }
 
-    const coefV = diff.filter(function (t) { return t.powers[v] === 1; }).reduce(function (s, t) { return s + t.coef; }, 0);
+    // maxDeg === 1: the coefficient of v can itself be an expression in other letters
+    // (like xy = 8, solving for y - the coefficient of y is x), shown as a fraction.
+    const coefPoly = diff.filter(function (t) { return t.powers[v] === 1; }).map(function (t) {
+        const powers = Object.assign({}, t.powers);
+        delete powers[v];
+        return { coef: t.coef, powers: powers };
+    });
     const rest = diff.filter(function (t) { return !t.powers[v]; });
     const restNeg = negatePoly(rest);
-    const vTermText = termToString({ coef: coefV, powers: { [v]: 1 } });
-    addRaw("Move everything except " + v + " to the other side", vTermText + " = " + polyToString(restNeg));
-    const solved = restNeg.map(function (t) { return { coef: t.coef / coefV, powers: t.powers }; });
-    if (clean(coefV) !== 1) addRaw("Divide both sides by " + clean(coefV), v + " = " + polyToString(solved));
-    const finalText = v + " = " + polyToString(solved);
-    addRaw("Answer", finalText);
+    const coefIsPlainNumber = coefPoly.length <= 1 && (coefPoly.length === 0 || Object.keys(coefPoly[0].powers).length === 0);
+
+    if (coefIsPlainNumber) {
+        const coefV = coefPoly.length ? coefPoly[0].coef : 0;
+        const vTermText = termToString({ coef: coefV, powers: { [v]: 1 } });
+        addRaw("Move everything except " + v + " to the other side", vTermText + " = " + polyToString(restNeg));
+        const solved = restNeg.map(function (t) { return { coef: t.coef / coefV, powers: t.powers }; });
+        if (clean(coefV) !== 1) addRaw("Divide both sides by " + clean(coefV), v + " = " + polyToString(solved));
+        const finalText = v + " = " + polyToString(solved);
+        addRaw("Answer", finalText);
+        return finalText;
+    }
+
+    const coefDisplay = coefPoly.length > 1 ? "(" + polyToString(coefPoly) + ")" : polyToString(coefPoly);
+    const numDisplay = restNeg.length > 1 ? "(" + polyToString(restNeg) + ")" : polyToString(restNeg);
+    addRaw("Move everything with " + v + " to one side", coefDisplay + v + " = " + polyToString(restNeg));
+    const finalText = v + " = " + numDisplay + " / " + coefDisplay;
+    addRaw("Divide both sides by " + coefDisplay, finalText);
     return finalText;
 }
 
@@ -697,15 +782,29 @@ function flipRel(rel) {
     return { "<": ">", "<=": ">=", ">": "<", ">=": "<=" }[rel];
 }
 
-function solveInequality(leftPoly, rightPoly, rel, vars) {
-    if (vars.length !== 1) {
-        return "Inequalities need exactly one letter; this has " + (vars.length === 0 ? "none" : vars.join(", ")) + ".";
-    }
-    const v = vars[0];
+function solveInequality(leftPoly, rightPoly, rel, vars, instructionText) {
+    if (vars.length === 0) return "There's no letter in this inequality to solve for.";
+    const solveFor = (instructionText || "").match(/solve for ([a-z])\b/);
+    let v;
+    if (solveFor && vars.includes(solveFor[1])) v = solveFor[1];
+    else if (vars.length === 1) v = vars[0];
+    else return "This inequality has more than one letter (" + vars.join(", ") + "). Try adding a line like \"solve for " + vars[0] + ".\"";
+
     const diff = combineTerms(leftPoly.concat(negatePoly(rightPoly)));
     const maxDeg = diff.reduce(function (m, t) { return Math.max(m, t.powers[v] || 0); }, 0);
     if (maxDeg === 0) return "There's no \"" + v + "\" in this inequality to solve for.";
     if (maxDeg >= 2) return "This solver handles linear inequalities only (" + v + " to the 1st power), not " + v + "^" + maxDeg + ".";
+
+    // Dividing an inequality by an expression of unknown sign is undecidable (don't know
+    // whether to flip it) without case-splitting on that sign - a real math limit here.
+    const crossTerm = diff.find(function (t) {
+        if (!t.powers[v]) return false;
+        return Object.keys(t.powers).some(function (k) { return k !== v && t.powers[k]; });
+    });
+    if (crossTerm) {
+        const other = Object.keys(crossTerm.powers).find(function (k) { return k !== v; });
+        return "Dividing this inequality by " + other + " isn't safe here — whether to flip the sign depends on whether " + other + " is positive or negative, which isn't known.";
+    }
 
     addRaw("Move everything to one side", polyToString(diff) + " " + rel + " 0");
     const coefV = diff.filter(function (t) { return t.powers[v] === 1; }).reduce(function (s, t) { return s + t.coef; }, 0);
@@ -722,6 +821,12 @@ function solveInequality(leftPoly, rightPoly, rel, vars) {
         } else {
             addRaw("Divide both sides by " + clean(coefV), v + " " + rel + " " + polyToString(solved));
         }
+    }
+
+    if (polyVars(solved).length > 0) {
+        const finalText = v + " " + finalRel + " " + polyToString(solved);
+        addRaw("Answer", finalText);
+        return finalText;
     }
 
     const x = clean(solved.length ? solved[0].coef : 0);
@@ -779,6 +884,55 @@ function solveSystem(diff1, diff2, v1, v2) {
     return v1 + " = " + x1 + (f1 ? " (" + f1 + ")" : "") + ",  " + v2 + " = " + x2 + (f2 ? " (" + f2 + ")" : "");
 }
 
+// ---------- A system of 3+ linear equations in that many unknowns (Gauss-Jordan) ----------
+
+function solveLinearSystemN(diffs, vars) {
+    const n = vars.length;
+    const matrix = diffs.map(function (diff) {
+        const row = vars.map(function (v) {
+            return diff.filter(function (t) { return t.powers[v] === 1; }).reduce(function (s, t) { return s + t.coef; }, 0);
+        });
+        const k = diff.filter(function (t) { return Object.keys(t.powers).length === 0; }).reduce(function (s, t) { return s + t.coef; }, 0);
+        row.push(-k);
+        return row;
+    });
+
+    const m = matrix.map(function (row) { return row.slice(); });
+    for (let col = 0; col < n; col++) {
+        let pivotRow = col;
+        for (let r = col + 1; r < n; r++) if (Math.abs(m[r][col]) > Math.abs(m[pivotRow][col])) pivotRow = r;
+        if (Math.abs(m[pivotRow][col]) < 1e-9) continue;
+        if (pivotRow !== col) { const tmp = m[col]; m[col] = m[pivotRow]; m[pivotRow] = tmp; }
+        const pivotVal = m[col][col];
+        for (let r = 0; r < n; r++) {
+            if (r === col) continue;
+            const factor = m[r][col] / pivotVal;
+            if (factor === 0) continue;
+            for (let c = col; c <= n; c++) m[r][c] -= factor * m[col][c];
+        }
+    }
+
+    for (let i = 0; i < n; i++) {
+        const rowCoefsAllZero = vars.every(function (v, c) { return Math.abs(m[i][c]) < 1e-9; });
+        if (rowCoefsAllZero) {
+            if (Math.abs(m[i][n]) > 1e-9) {
+                addRaw("Row-reduce (Gaussian elimination)", "a row reduces to 0 = " + clean(m[i][n]) + " — contradiction");
+                return "No solution (the equations contradict each other).";
+            }
+            addRaw("Row-reduce (Gaussian elimination)", "a row reduces to 0 = 0 — one equation is a combination of the others");
+            return "Infinitely many solutions (one equation is a combination of the others).";
+        }
+    }
+
+    addRaw("Row-reduce (Gaussian elimination)", "diagonalized — each letter isolated on its own");
+    const values = vars.map(function (v, i) { return clean(m[i][n] / m[i][i]); });
+    values.forEach(function (val, i) {
+        const f = asFraction(val);
+        addRaw(vars[i] + " =", vars[i] + " = " + val + (f ? "  (= " + f + ")" : ""));
+    });
+    return vars.map(function (v, i) { const f = asFraction(values[i]); return v + " = " + values[i] + (f ? " (" + f + ")" : ""); }).join(",  ");
+}
+
 // ---------- Showing the steps ----------
 
 function addRaw(label, math) {
@@ -817,8 +971,6 @@ function parseSide(tokens) {
 }
 
 function runSystem(mathTexts) {
-    if (mathTexts.length > 2) return "This solver handles up to 2 equations at once (a system of 2), not " + mathTexts.length + ".";
-
     const diffs = [];
     mathTexts.forEach(function (mt) {
         const tokens = insertImplicitMul(tokenizeMath(normalizeMath(mt)));
@@ -830,11 +982,22 @@ function runSystem(mathTexts) {
         diffs.push(combineTerms(leftPoly.concat(negatePoly(rightPoly))));
     });
 
-    const allVars = Array.from(new Set(polyVars(diffs[0]).concat(polyVars(diffs[1])))).sort();
-    if (allVars.length !== 2) {
-        return "A system needs exactly 2 letters total; this has " + (allVars.length === 0 ? "none" : allVars.join(", ")) + ".";
+    const allVars = Array.from(new Set(diffs.reduce(function (acc, d) { return acc.concat(polyVars(d)); }, []))).sort();
+    if (allVars.length !== diffs.length) {
+        return "A system needs the same number of equations as letters to solve directly; this has " + diffs.length + " equation(s) and "
+            + (allVars.length ? allVars.length + " letter(s) (" + allVars.join(", ") + ")" : "no letters") + ".";
     }
-    return solveSystem(diffs[0], diffs[1], allVars[0], allVars[1]);
+
+    const nonLinear = diffs.some(function (d) {
+        return d.some(function (t) {
+            const keys = Object.keys(t.powers).filter(function (k) { return t.powers[k]; });
+            return keys.some(function (k) { return t.powers[k] >= 2; }) || keys.length >= 2;
+        });
+    });
+    if (nonLinear) return "This system isn't linear (found a squared term or two letters multiplied together) — this solver only does linear systems.";
+
+    if (allVars.length === 2) return solveSystem(diffs[0], diffs[1], allVars[0], allVars[1]);
+    return solveLinearSystemN(diffs, allVars);
 }
 
 function runSolver(rawText) {
@@ -846,8 +1009,8 @@ function runSolver(rawText) {
     const mathText = mathTexts[0];
     const normalized = normalizeMath(mathText);
 
-    const trigForward = normalized.match(/^(sin|cos|tan)\(([a-z])\)=(-?[0-9]*\.?[0-9]+)$/);
-    const trigBackward = !trigForward && normalized.match(/^(-?[0-9]*\.?[0-9]+)=(sin|cos|tan)\(([a-z])\)$/);
+    const trigForward = normalized.match(/^(sin|cos|tan)\(([^()]+)\)=(-?[0-9]*\.?[0-9]+)$/);
+    const trigBackward = !trigForward && normalized.match(/^(-?[0-9]*\.?[0-9]+)=(sin|cos|tan)\(([^()]+)\)$/);
     if (trigForward) return solveTrigEquation(trigForward[1], trigForward[2], Number(trigForward[3]), mathText);
     if (trigBackward) return solveTrigEquation(trigBackward[2], trigBackward[3], Number(trigBackward[1]), mathText);
 
@@ -875,7 +1038,7 @@ function runSolver(rawText) {
 
     const vars = polyVars(combineTerms(leftPoly.concat(rightPoly)));
 
-    if (relInfo.rel !== "=") return solveInequality(leftPoly, rightPoly, relInfo.rel, vars);
+    if (relInfo.rel !== "=") return solveInequality(leftPoly, rightPoly, relInfo.rel, vars, instructionText);
 
     const task = detectTask(instructionText, vars);
 
