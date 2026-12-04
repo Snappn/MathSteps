@@ -31,33 +31,42 @@ function asFraction(n) {
     return null;
 }
 
-// ---------- Split the pasted text into "the math" and "the instruction" ----------
-// A sentence counts as math if every letter-group in it is a single letter (a variable)
-// or a known function name, and it has at least one digit/operator/= in it.
+// ---------- Split the pasted text into "the math" (one or more equations/expressions) ----------
+// and "the instruction." A sentence counts as math if every letter-group in it is a single
+// letter (a variable) or a known function name, and it has at least one digit/operator/relation
+// in it. A sentence can itself hold more than one equation (joined by "and" or a comma) - that's
+// how a system of equations shows up.
 
 function splitProblem(raw) {
-    const sentences = raw.split(/(?<=[.!?])\s+|\n+/).map(function (s) { return s.trim(); }).filter(Boolean);
-    let mathSentence = null;
+    const sentences = raw.split(/(?<=[.!?:])\s+|\n+/).map(function (s) { return s.trim(); }).filter(Boolean);
+    const mathTexts = [];
     const instructionParts = [];
+
+    function looksMath(piece) {
+        const words = piece.split(/\s+/).filter(Boolean);
+        return words.length > 0 && words.every(function (w) {
+            const letters = w.match(/[a-zA-Z]+/g) || [];
+            return letters.every(function (chunk) { return chunk.length === 1 || FUNCS.includes(chunk.toLowerCase()); });
+        }) && /[0-9=+\-*/^()<>]/.test(piece);
+    }
 
     sentences.forEach(function (s) {
         const bare = s.replace(/[.!?]+$/, "");
-        const words = bare.split(/\s+/).filter(Boolean);
-        const looksMath = words.length > 0 && words.every(function (w) {
-            const letters = w.match(/[a-zA-Z]+/g) || [];
-            const ok = letters.every(function (chunk) { return chunk.length === 1 || FUNCS.includes(chunk.toLowerCase()); });
-            return ok;
-        }) && /[0-9=+\-*/^()]/.test(bare);
-        if (looksMath && mathSentence === null) mathSentence = bare;
-        else instructionParts.push(s);
+        const pieces = bare.split(/\band\b|,(?=\s*[a-zA-Z0-9])/i).map(function (p) { return p.trim(); }).filter(Boolean);
+        if (pieces.length > 0 && pieces.every(looksMath)) {
+            pieces.forEach(function (p) { mathTexts.push(p); });
+        } else {
+            instructionParts.push(s);
+        }
     });
 
-    if (mathSentence === null) {
-        mathSentence = sentences.length ? sentences[sentences.length - 1].replace(/[.!?]+$/, "") : raw;
+    if (mathTexts.length === 0) {
+        const last = sentences.length ? sentences[sentences.length - 1].replace(/[.!?]+$/, "") : raw;
+        mathTexts.push(last);
         instructionParts.length = 0;
         sentences.slice(0, -1).forEach(function (s) { instructionParts.push(s); });
     }
-    return { mathText: mathSentence, instructionText: instructionParts.join(" ").toLowerCase() };
+    return { mathTexts: mathTexts, instructionText: instructionParts.join(" ").toLowerCase() };
 }
 
 // ---------- Tokenize the math part ----------
@@ -89,7 +98,13 @@ function tokenizeMath(s) {
             i = j;
         } else if (c === "(") { tokens.push({ t: "lp" }); i = i + 1; }
         else if (c === ")") { tokens.push({ t: "rp" }); i = i + 1; }
-        else if (c === "=") { tokens.push({ t: "eq" }); i = i + 1; }
+        else if (c === "=") { tokens.push({ t: "rel", v: "=" }); i = i + 1; }
+        else if (c === "<" || c === ">") {
+            let rel = c;
+            if (s[i + 1] === "=") { rel = rel + "="; i = i + 1; }
+            tokens.push({ t: "rel", v: rel });
+            i = i + 1;
+        }
         else if ("+-*/^".includes(c)) { tokens.push({ t: "op", v: c }); i = i + 1; }
         else throw new Error("I don't know what \"" + c + "\" means here.");
     }
@@ -111,18 +126,18 @@ function insertImplicitMul(tokens) {
     return out;
 }
 
-// A legitimate = is never inside parentheses, for anything this solver handles.
-function splitEquals(tokens) {
-    let depth = 0, idx = -1;
+// A legitimate relation (=, <, >, <=, >=) is never inside parentheses.
+function splitRelation(tokens) {
+    let depth = 0, idx = -1, rel = null;
     tokens.forEach(function (tok, k) {
         if (tok.t === "lp") depth = depth + 1;
         else if (tok.t === "rp") depth = depth - 1;
-        else if (tok.t === "eq" && depth === 0) {
-            if (idx !== -1) throw new Error("Only one = please.");
-            idx = k;
+        else if (tok.t === "rel" && depth === 0) {
+            if (idx !== -1) throw new Error("Only one =, <, or > please.");
+            idx = k; rel = tok.v;
         }
     });
-    return idx;
+    return idx === -1 ? null : { idx: idx, rel: rel };
 }
 
 // ---------- Parse tokens into an expression tree (+ - lowest, then * /, then ^, then unary -) ----------
@@ -539,6 +554,94 @@ function solveSlopeIntercept(leftPoly, rightPoly, vars) {
         + "  →  y = " + polyToString(solved);
 }
 
+// ---------- Linear inequalities: one variable, <, >, <=, or >= ----------
+
+function flipRel(rel) {
+    return { "<": ">", "<=": ">=", ">": "<", ">=": "<=" }[rel];
+}
+
+function solveInequality(leftPoly, rightPoly, rel, vars) {
+    if (vars.length !== 1) {
+        return "Inequalities need exactly one letter; this has " + (vars.length === 0 ? "none" : vars.join(", ")) + ".";
+    }
+    const v = vars[0];
+    const diff = combineTerms(leftPoly.concat(negatePoly(rightPoly)));
+    const maxDeg = diff.reduce(function (m, t) { return Math.max(m, t.powers[v] || 0); }, 0);
+    if (maxDeg === 0) return "There's no \"" + v + "\" in this inequality to solve for.";
+    if (maxDeg >= 2) return "This solver handles linear inequalities only (" + v + " to the 1st power), not " + v + "^" + maxDeg + ".";
+
+    addRaw("Move everything to one side", polyToString(diff) + " " + rel + " 0");
+    const coefV = diff.filter(function (t) { return t.powers[v] === 1; }).reduce(function (s, t) { return s + t.coef; }, 0);
+    const rest = diff.filter(function (t) { return !t.powers[v]; });
+    const restNeg = negatePoly(rest);
+    addRaw("Move everything except " + v + " to the other side", termToString({ coef: coefV, powers: { [v]: 1 } }) + " " + rel + " " + polyToString(restNeg));
+
+    const solved = restNeg.map(function (t) { return { coef: t.coef / coefV, powers: t.powers }; });
+    let finalRel = rel;
+    if (clean(coefV) !== 1) {
+        if (coefV < 0) {
+            finalRel = flipRel(rel);
+            addRaw("Divide by " + clean(coefV) + " — NEGATIVE, so flip " + rel + " to " + finalRel, v + " " + finalRel + " " + polyToString(solved));
+        } else {
+            addRaw("Divide both sides by " + clean(coefV), v + " " + rel + " " + polyToString(solved));
+        }
+    }
+
+    const x = clean(solved.length ? solved[0].coef : 0);
+    const fraction = asFraction(x);
+    const included = finalRel === "<=" || finalRel === ">=";
+    const goesLeft = finalRel === "<" || finalRel === "<=";
+    const interval = goesLeft ? "(-∞, " + x + (included ? "]" : ")") : (included ? "[" : "(") + x + ", ∞)";
+    addRaw("Interval notation", interval);
+    addRaw("On a number line", (included ? "filled" : "open") + " dot at " + x + ", shade " + (goesLeft ? "left" : "right"));
+
+    return v + " " + finalRel + " " + x + (fraction ? "  (= " + fraction + ")" : "") + "   →   " + interval;
+}
+
+// ---------- A system of 2 linear equations in 2 unknowns ----------
+
+function solveSystem(diff1, diff2, v1, v2) {
+    function coefOf(diff, v) { return diff.filter(function (t) { return t.powers[v] === 1 && Object.keys(t.powers).length === 1; }).reduce(function (s, t) { return s + t.coef; }, 0); }
+    function constOf(diff) { return diff.filter(function (t) { return Object.keys(t.powers).length === 0; }).reduce(function (s, t) { return s + t.coef; }, 0); }
+
+    const a1 = coefOf(diff1, v1), b1 = coefOf(diff1, v2), rhs1 = -constOf(diff1);
+    const a2 = coefOf(diff2, v1), b2 = coefOf(diff2, v2), rhs2 = -constOf(diff2);
+
+    function standardForm(a, v1n, b, v2n, rhs) {
+        return termToString({ coef: a, powers: { [v1n]: 1 } }) + (b >= 0 ? " + " : " - ") + termToString({ coef: Math.abs(b), powers: { [v2n]: 1 } }) + " = " + clean(rhs);
+    }
+    addRaw("Equation 1 (standard form)", standardForm(a1, v1, b1, v2, rhs1));
+    addRaw("Equation 2 (standard form)", standardForm(a2, v1, b2, v2, rhs2));
+
+    const D = clean(a1 * b2 - a2 * b1);
+    if (D === 0) {
+        const check = clean(rhs1 * b2 - rhs2 * b1);
+        if (check === 0) {
+            addRaw("Both equations describe the same line", "infinitely many solutions");
+            return "Infinitely many solutions (the two equations are the same line).";
+        }
+        addRaw("The lines are parallel", "no " + v1 + "/" + v2 + " pair works for both");
+        return "No solution (the lines are parallel).";
+    }
+
+    addRaw("Multiply Eq 1 by " + clean(b2) + ", Eq 2 by " + clean(b1),
+        clean(a1 * b2) + v1 + " + " + clean(b1 * b2) + v2 + " = " + clean(rhs1 * b2)
+        + "   and   " + clean(a2 * b1) + v1 + " + " + clean(b1 * b2) + v2 + " = " + clean(rhs2 * b1));
+    addRaw("Subtract to eliminate " + v2, clean(D) + v1 + " = " + clean(rhs1 * b2 - rhs2 * b1));
+    const x1 = clean((rhs1 * b2 - rhs2 * b1) / D);
+    const f1 = asFraction(x1);
+    addRaw(v1 + " =", v1 + " = " + x1 + (f1 ? "  (= " + f1 + ")" : ""));
+
+    const back = b1 !== 0 ? { a: a1, b: b1, rhs: rhs1, label: "Equation 1" } : { a: a2, b: b2, rhs: rhs2, label: "Equation 2" };
+    if (back.b === 0) return v1 + " = " + x1 + (f1 ? " (" + f1 + ")" : "") + ", but " + v2 + " couldn't be isolated from either equation — check the system.";
+    const x2 = clean((back.rhs - back.a * x1) / back.b);
+    const f2 = asFraction(x2);
+    addRaw("Substitute " + v1 + " = " + x1 + " into " + back.label, clean(back.a) + "(" + x1 + ") + " + clean(back.b) + v2 + " = " + clean(back.rhs));
+    addRaw(v2 + " =", v2 + " = " + x2 + (f2 ? "  (= " + f2 + ")" : ""));
+
+    return v1 + " = " + x1 + (f1 ? " (" + f1 + ")" : "") + ",  " + v2 + " = " + x2 + (f2 ? " (" + f2 + ")" : "");
+}
+
 // ---------- Showing the steps ----------
 
 function addRaw(label, math) {
@@ -559,23 +662,56 @@ function addRaw(label, math) {
     document.getElementById("steps").appendChild(li);
 }
 
-function runSolver(rawText) {
-    const split = splitProblem(rawText);
-    const mathText = split.mathText, instructionText = split.instructionText;
-
-    const normalized = mathText.toLowerCase()
+function normalizeMath(text) {
+    const normalized = text.toLowerCase()
         .replace(/[×·]/g, "*").replace(/÷/g, "/").replace(/[−–]/g, "-")
         .replace(/²/g, "^2").replace(/³/g, "^3").replace(/√/g, "sqrt")
+        .replace(/≤/g, "<=").replace(/≥/g, ">=")
         .replace(/\s+/g, "").replace(/[.!?]+$/, "");
-
     if (!/[0-9a-z]/.test(normalized)) {
         throw new Error("I couldn't find a math expression in that — paste the actual equation or expression, like 6x - 9y = 54.");
     }
+    return normalized;
+}
 
+function parseSide(tokens) {
+    if (tokens.length === 0) throw new Error("One side of the equation is empty.");
+    return toPoly(parseTokens(tokens));
+}
+
+function runSystem(mathTexts) {
+    if (mathTexts.length > 2) return "This solver handles up to 2 equations at once (a system of 2), not " + mathTexts.length + ".";
+
+    const diffs = [];
+    mathTexts.forEach(function (mt) {
+        const tokens = insertImplicitMul(tokenizeMath(normalizeMath(mt)));
+        const relInfo = splitRelation(tokens);
+        if (!relInfo) throw new Error("\"" + mt + "\" doesn't look like an equation.");
+        if (relInfo.rel !== "=") throw new Error("This solver handles systems of equations (=), not inequalities, for now.");
+        const leftPoly = parseSide(tokens.slice(0, relInfo.idx)), rightPoly = parseSide(tokens.slice(relInfo.idx + 1));
+        addRaw("Equation", polyToString(leftPoly) + " = " + polyToString(rightPoly));
+        diffs.push(combineTerms(leftPoly.concat(negatePoly(rightPoly))));
+    });
+
+    const allVars = Array.from(new Set(polyVars(diffs[0]).concat(polyVars(diffs[1])))).sort();
+    if (allVars.length !== 2) {
+        return "A system needs exactly 2 letters total; this has " + (allVars.length === 0 ? "none" : allVars.join(", ")) + ".";
+    }
+    return solveSystem(diffs[0], diffs[1], allVars[0], allVars[1]);
+}
+
+function runSolver(rawText) {
+    const split = splitProblem(rawText);
+    const mathTexts = split.mathTexts, instructionText = split.instructionText;
+
+    if (mathTexts.length >= 2) return runSystem(mathTexts);
+
+    const mathText = mathTexts[0];
+    const normalized = normalizeMath(mathText);
     const tokens = insertImplicitMul(tokenizeMath(normalized));
-    const eqIdx = splitEquals(tokens);
+    const relInfo = splitRelation(tokens);
 
-    if (eqIdx === -1) {
+    if (!relInfo) {
         const tree = parseTokens(tokens);
         addRaw("The expression", mathText);
         const poly = toPoly(tree);
@@ -590,13 +726,14 @@ function runSolver(rawText) {
         return "= " + n + (fraction ? " = " + fraction : "");
     }
 
-    const leftTokens = tokens.slice(0, eqIdx), rightTokens = tokens.slice(eqIdx + 1);
-    if (leftTokens.length === 0 || rightTokens.length === 0) throw new Error("One side of the = is empty.");
-    addRaw("The equation", mathText);
-    const leftPoly = toPoly(parseTokens(leftTokens)), rightPoly = toPoly(parseTokens(rightTokens));
-    addRaw("Both sides, simplified", polyToString(leftPoly) + " = " + polyToString(rightPoly));
+    const leftPoly = parseSide(tokens.slice(0, relInfo.idx)), rightPoly = parseSide(tokens.slice(relInfo.idx + 1));
+    addRaw(relInfo.rel === "=" ? "The equation" : "The inequality", mathText);
+    addRaw("Both sides, simplified", polyToString(leftPoly) + " " + relInfo.rel + " " + polyToString(rightPoly));
 
     const vars = polyVars(combineTerms(leftPoly.concat(rightPoly)));
+
+    if (relInfo.rel !== "=") return solveInequality(leftPoly, rightPoly, relInfo.rel, vars);
+
     const task = detectTask(instructionText, vars);
 
     if (task.type === "simplify") {
