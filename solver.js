@@ -467,6 +467,135 @@ function solveQuadraticZero(A, B, C, v) {
     return rootText(v, x1) + "  or  " + rootText(v, x2) + exactText;
 }
 
+// ---------- Degree 3-4: rational root theorem + synthetic division down to a quadratic ----------
+
+function wholeFactorsOf(n) {
+    n = Math.abs(Math.round(n));
+    if (n === 0) return [1];
+    const out = [];
+    for (let i = 1; i <= n; i++) if (n % i === 0) out.push(i);
+    return out;
+}
+
+function evalPolyCoeffs(coeffs, x) {
+    return coeffs.reduce(function (sum, c, i) { return sum + c * Math.pow(x, i); }, 0);
+}
+
+// coeffs ascending, index = power of v. Returns the quotient after dividing by (v - root).
+function syntheticDivide(coeffsAscending, root) {
+    const desc = coeffsAscending.slice().reverse();
+    const resultDesc = [desc[0]];
+    for (let i = 1; i < desc.length; i++) resultDesc.push(desc[i] + resultDesc[i - 1] * root);
+    resultDesc.pop(); // the remainder, expected ~0
+    return resultDesc.reverse();
+}
+
+function trimLeadingZeros(coeffs) {
+    const out = coeffs.slice();
+    while (out.length > 1 && clean(out[out.length - 1]) === 0) out.pop();
+    return out;
+}
+
+function polyFromCoeffs(coeffs, v) {
+    const terms = coeffs.map(function (c, i) { return { coef: c, powers: i === 0 ? {} : { [v]: i } }; })
+        .filter(function (t) { return clean(t.coef) !== 0; });
+    return polyToString(terms.length ? terms : [{ coef: 0, powers: {} }]);
+}
+
+function finalizeRoots(collected, v) {
+    const unique = Array.from(new Set(collected.map(function (r) { return clean(r); })));
+    const texts = unique.map(function (r) { return rootText(v, r); });
+    if (texts.length === 1) { addRaw("Answer", texts[0]); return "One answer: " + texts[0] + "."; }
+    addRaw("All answers", texts.join("  or  "));
+    return texts.join("  or  ");
+}
+
+function finalizeQuadraticRoots(A, B, C, v, collected) {
+    addRaw("Remaining quadratic factor", polyFromCoeffs([C, B, A], v) + " = 0");
+    const disc = clean(B * B - 4 * A * C);
+    if (disc < 0) {
+        if (collected.length === 0) {
+            addRaw("Negative discriminant", "no real solutions from this factor");
+            return "No real solutions (the discriminant is negative).";
+        }
+        return finalizeRoots(collected, v) + "  (the remaining quadratic factor has no real roots)";
+    }
+    const root = Math.sqrt(disc);
+    collected.push(clean((-B + root) / (2 * A)), clean((-B - root) / (2 * A)));
+    return finalizeRoots(collected, v);
+}
+
+function solvePolynomialZero(coeffsIn, v, collected) {
+    collected = collected || [];
+    const coeffs = trimLeadingZeros(coeffsIn);
+    const deg = coeffs.length - 1;
+
+    if (deg === 0) {
+        if (collected.length === 0) return clean(coeffs[0]) === 0 ? "True for every " + v + "." : "That's false, so there's no solution.";
+        return finalizeRoots(collected, v);
+    }
+    if (deg === 1) {
+        collected.push(clean(-coeffs[0] / coeffs[1]));
+        return finalizeRoots(collected, v);
+    }
+    if (deg === 2) return finalizeQuadraticRoots(coeffs[2], coeffs[1], coeffs[0], v, collected);
+
+    if (!coeffs.every(function (c) { return Number.isInteger(c); })) {
+        return "A degree-" + deg + " equation needs whole-number coefficients for this solver.";
+    }
+
+    if (clean(coeffs[0]) === 0) {
+        addRaw("Factor out " + v, v + " × (a degree-" + (deg - 1) + " factor) = 0");
+        collected.push(0);
+        return solvePolynomialZero(coeffs.slice(1), v, collected);
+    }
+
+    const pFactors = wholeFactorsOf(coeffs[0]), qFactors = wholeFactorsOf(coeffs[deg]);
+    const candidates = [];
+    pFactors.forEach(function (p) { qFactors.forEach(function (q) { candidates.push(p / q, -p / q); }); });
+    const unique = Array.from(new Set(candidates.map(function (c) { return clean(c); })));
+    const root = unique.find(function (c) { return Math.abs(evalPolyCoeffs(coeffs, c)) < 1e-6; });
+
+    if (root === undefined) {
+        if (collected.length > 0) {
+            return finalizeRoots(collected, v) + "  (plus a degree-" + deg + " factor this solver couldn't find a nice root for)";
+        }
+        return "No whole-number or simple-fraction root found; this solver doesn't go further for degree " + deg + ".";
+    }
+
+    addRaw("Try a rational root (rational root theorem)", v + " = " + root + " works");
+    collected.push(root);
+    const quotient = syntheticDivide(coeffs, root);
+    addRaw("Divide out (" + v + (root >= 0 ? " - " + root : " + " + (-root)) + ")", polyFromCoeffs(quotient, v) + " = 0");
+    return solvePolynomialZero(quotient, v, collected);
+}
+
+// ---------- Basic trig equations: sin(v) = k, cos(v) = k, tan(v) = k ----------
+
+function solveTrigEquation(func, v, k, mathText) {
+    addRaw("The equation", mathText);
+    const inverse = { sin: Math.asin, cos: Math.acos, tan: Math.atan }[func];
+
+    if ((func === "sin" || func === "cos") && Math.abs(k) > 1) {
+        return func + "(" + v + ") can never be " + k + " — " + func + " only ranges from -1 to 1.";
+    }
+
+    const principalRad = inverse(k);
+    if (principalRad === undefined || Number.isNaN(principalRad)) return func + "(" + v + ") = " + k + " has no real solution.";
+    const principalDeg = clean(principalRad * 180 / Math.PI);
+
+    addRaw("Take the inverse " + func, v + " = " + func + "⁻¹(" + k + ")");
+    addRaw("Principal value", v + " ≈ " + principalDeg + "°  (" + clean(principalRad) + " radians)");
+
+    let general;
+    if (func === "sin") general = v + " = " + principalDeg + "° + 360°n   or   " + v + " = " + clean(180 - principalDeg) + "° + 360°n";
+    else if (func === "cos") general = v + " = ±" + principalDeg + "° + 360°n";
+    else general = v + " = " + principalDeg + "° + 180°n";
+    addRaw("General solution (n = any integer)", general);
+
+    return v + " ≈ " + principalDeg + "° (" + clean(principalRad) + " rad).  General solution: " + general;
+}
+
 // ---------- "Solve for <v>" (any number of other variables, v to the 1st or 2nd power) ----------
 
 function solveForVariable(leftPoly, rightPoly, v) {
@@ -488,7 +617,6 @@ function solveForVariable(leftPoly, rightPoly, v) {
         }
         return "After " + v + " cancels, this is left: 0 = " + polyToString(diff) + ".";
     }
-    if (maxDeg >= 3) return "This solver handles up to " + v + "² (quadratic), not " + v + "^" + maxDeg + ".";
 
     const crossTerm = diff.find(function (t) {
         if (!t.powers[v]) return false;
@@ -500,6 +628,15 @@ function solveForVariable(leftPoly, rightPoly, v) {
     }
 
     addRaw("Move everything to one side", polyToString(diff) + " = 0");
+
+    if (maxDeg >= 3) {
+        if (maxDeg > 4) return "This solver handles up to degree 4, not degree " + maxDeg + ".";
+        const coeffs = [];
+        for (let p = 0; p <= maxDeg; p++) {
+            coeffs.push(diff.filter(function (t) { return (t.powers[v] || 0) === p; }).reduce(function (s, t) { return s + t.coef; }, 0));
+        }
+        return solvePolynomialZero(coeffs, v);
+    }
 
     if (maxDeg === 2) {
         const A = diff.filter(function (t) { return t.powers[v] === 2; }).reduce(function (s, t) { return s + t.coef; }, 0);
@@ -708,6 +845,12 @@ function runSolver(rawText) {
 
     const mathText = mathTexts[0];
     const normalized = normalizeMath(mathText);
+
+    const trigForward = normalized.match(/^(sin|cos|tan)\(([a-z])\)=(-?[0-9]*\.?[0-9]+)$/);
+    const trigBackward = !trigForward && normalized.match(/^(-?[0-9]*\.?[0-9]+)=(sin|cos|tan)\(([a-z])\)$/);
+    if (trigForward) return solveTrigEquation(trigForward[1], trigForward[2], Number(trigForward[3]), mathText);
+    if (trigBackward) return solveTrigEquation(trigBackward[2], trigBackward[3], Number(trigBackward[1]), mathText);
+
     const tokens = insertImplicitMul(tokenizeMath(normalized));
     const relInfo = splitRelation(tokens);
 
