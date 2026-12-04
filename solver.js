@@ -1,20 +1,19 @@
-// Step solver: type a problem, see every step in PEMDAS order.
-// Lessons 1-4 (pieces, × ÷ pass, + − pass, parentheses) written by Derrick 10/24.
+// Step solver: paste a problem (with or without an instruction sentence), see every step.
+// Lessons 1-4 (pieces, x / pass, + - pass, parentheses) written by Derrick 10/24.
 // Lessons 5-6 (exponents, pasted symbols, negatives, 2(3+4), solving for x) finished by Mark 10/30.
-// Lesson 7 (x², quadratic equations: factoring then the quadratic formula) finished by Mark 12/4.
+// Lesson 7 (x^2, quadratic equations) finished by Mark 12/4 (morning).
+// Lesson 8 (REWRITE): a real expression tree + general polynomial engine, any variable
+// names (not just x), and a task detector that reads the instruction sentence ("find
+// the slope and y-intercept", "solve for y") to decide what to do. Finished by Mark 12/4.
 //
-// Every number piece is a value { A, B, C } meaning A·x² + B·x + C. Plain numbers have
-// A = 0, B = 0, so the same passes work for "12 + 3*4.5", for "3(x - 2) = x + 4", and for
-// "2x^2 - x - 15 = 0". FOIL ((x+3)(x-2)) and squaring a binomial ((x+3)^2) both land here too,
-// since (linear) × (linear) and (linear)^2 both come out to degree 2 or less.
+// Architecture (same idea Photomath/Mathway/the open-source "mathsteps" project use):
+// text -> tokens -> expression tree -> normalized polynomial (a list of terms, each a
+// coefficient and a power for each variable in it) -> a task-specific solving module.
+// Trade-off, disclosed: plain arithmetic's steps are coarser now (expand, then combine)
+// instead of one step per operator, in exchange for handling any variable name, more
+// than one variable, and reading what the problem is actually asking for.
 
-function value(A, B, C) {
-    return { A: A, B: B, C: C };
-}
-
-function isValue(piece) {
-    return typeof piece === "object";
-}
+const FUNCS = ["sin", "cos", "tan", "sqrt", "log", "ln"];
 
 // Rounds float noise: 0.1*3 shows 0.3, not 0.30000000000000004.
 function clean(n) {
@@ -32,268 +31,343 @@ function asFraction(n) {
     return null;
 }
 
-// { A: 2, B: 1, C: -6 } -> "2x² + x - 6", { A: 0, B: 0, C: 5 } -> "5", "*" -> "×"
-function show(v) {
-    if (!isValue(v)) return { "*": "×", "/": "÷" }[v] ?? v;
-    const A = clean(v.A), B = clean(v.B), C = clean(v.C);
-    const terms = [];
-    if (A !== 0) terms.push((A === 1 ? "" : A === -1 ? "-" : A) + "x²");
-    if (B !== 0) terms.push((B === 1 ? "" : B === -1 ? "-" : B) + "x");
-    if (terms.length === 0) return String(C);
-    let out = terms[0];
-    for (let i = 1; i < terms.length; i++) {
-        out += terms[i].charAt(0) === "-" ? " - " + terms[i].slice(1) : " + " + terms[i];
+// ---------- Split the pasted text into "the math" and "the instruction" ----------
+// A sentence counts as math if every letter-group in it is a single letter (a variable)
+// or a known function name, and it has at least one digit/operator/= in it.
+
+function splitProblem(raw) {
+    const sentences = raw.split(/(?<=[.!?])\s+|\n+/).map(function (s) { return s.trim(); }).filter(Boolean);
+    let mathSentence = null;
+    const instructionParts = [];
+
+    sentences.forEach(function (s) {
+        const bare = s.replace(/[.!?]+$/, "");
+        const words = bare.split(/\s+/).filter(Boolean);
+        const looksMath = words.length > 0 && words.every(function (w) {
+            const letters = w.match(/[a-zA-Z]+/g) || [];
+            const ok = letters.every(function (chunk) { return chunk.length === 1 || FUNCS.includes(chunk.toLowerCase()); });
+            return ok;
+        }) && /[0-9=+\-*/^()]/.test(bare);
+        if (looksMath && mathSentence === null) mathSentence = bare;
+        else instructionParts.push(s);
+    });
+
+    if (mathSentence === null) {
+        mathSentence = sentences.length ? sentences[sentences.length - 1].replace(/[.!?]+$/, "") : raw;
+        instructionParts.length = 0;
+        sentences.slice(0, -1).forEach(function (s) { instructionParts.push(s); });
     }
-    if (C !== 0) out += C < 0 ? " - " + -C : " + " + C;
+    return { mathText: mathSentence, instructionText: instructionParts.join(" ").toLowerCase() };
+}
+
+// ---------- Tokenize the math part ----------
+
+function tokenizeMath(s) {
+    const tokens = [];
+    let i = 0;
+    while (i < s.length) {
+        const c = s[i];
+        if ("0123456789.".includes(c)) {
+            let j = i;
+            while (j < s.length && "0123456789.".includes(s[j])) j = j + 1;
+            const numStr = s.slice(i, j);
+            if ((numStr.match(/\./g) || []).length > 1) throw new Error("\"" + numStr + "\" isn't a number.");
+            tokens.push({ t: "num", v: Number(numStr) });
+            i = j;
+        } else if (/[a-z]/.test(c)) {
+            let j = i;
+            while (j < s.length && /[a-z]/.test(s[j])) j = j + 1;
+            const word = s.slice(i, j);
+            if (FUNCS.includes(word) && s[j] === "(") {
+                tokens.push({ t: "func", v: word });
+            } else {
+                for (let k = 0; k < word.length; k++) {
+                    if (k > 0) tokens.push({ t: "op", v: "*" });
+                    tokens.push({ t: "var", v: word[k] });
+                }
+            }
+            i = j;
+        } else if (c === "(") { tokens.push({ t: "lp" }); i = i + 1; }
+        else if (c === ")") { tokens.push({ t: "rp" }); i = i + 1; }
+        else if (c === "=") { tokens.push({ t: "eq" }); i = i + 1; }
+        else if ("+-*/^".includes(c)) { tokens.push({ t: "op", v: c }); i = i + 1; }
+        else throw new Error("I don't know what \"" + c + "\" means here.");
+    }
+    return tokens;
+}
+
+// 2x, 3(x+1), xy, (1)(2), 2sin(x) all mean multiply: add the * nobody typed.
+function insertImplicitMul(tokens) {
+    const out = [];
+    tokens.forEach(function (tok) {
+        if (out.length) {
+            const prev = out[out.length - 1];
+            const prevEndsValue = prev.t === "num" || prev.t === "var" || prev.t === "rp";
+            const curStartsValue = tok.t === "num" || tok.t === "var" || tok.t === "func" || tok.t === "lp";
+            if (prevEndsValue && curStartsValue) out.push({ t: "op", v: "*" });
+        }
+        out.push(tok);
+    });
     return out;
 }
 
-// One value inside a step label: 2x + 3 gets ( ) so "2 × (x + 3)" reads right.
-function wrap(piece) {
-    const nonzero = [piece.A, piece.B, piece.C].filter(function (n) { return clean(n) !== 0; }).length;
-    return nonzero > 1 ? "(" + show(piece) + ")" : show(piece);
-}
-
-// A value with more than one term gets ( ) so "2 × (x + 3)" reads right,
-// and a negative number being powered gets ( ) so (-2) ^ 2 doesn't read as -2 ^ 2.
-function showAll(pieces) {
-    return pieces.map(function (piece, i) {
-        if (!isValue(piece) || pieces.length === 1) return show(piece);
-        const insideParens = pieces[i - 1] === "(" && pieces[i + 1] === ")";
-        const nonzero = [piece.A, piece.B, piece.C].filter(function (n) { return clean(n) !== 0; }).length;
-        const mixed = nonzero > 1;
-        const negativeBase = clean(piece.A) === 0 && clean(piece.B) === 0 && piece.C < 0 && pieces[i + 1] === "^";
-        return (mixed && !insideParens) || negativeBase ? "(" + show(piece) + ")" : show(piece);
-    }).join(" ");
-}
-
-// ---------- Lesson 1 (+ Lesson 5 Part B): chop the problem into pieces ----------
-
-function tokenize(text) {
-    // Pasted symbols become plain ones: × · → *, ÷ → /, − – → -, ² ³ → ^2 ^3
-    const s = text.toLowerCase()
-        .replace(/[×·]/g, "*").replace(/÷/g, "/").replace(/[−–]/g, "-")
-        .replace(/²/g, "^2").replace(/³/g, "^3").replace(/\s+/g, "");
-    const pieces = [];
-    let i = 0;
-
-    // 2(3), (1)(2) and 3x all mean multiply: add the * nobody typed.
-    function pushValueOrOpen(piece) {
-        const last = pieces[pieces.length - 1];
-        if (last !== undefined && (isValue(last) || last === ")")) pieces.push("*");
-        pieces.push(piece);
-    }
-
-    function readNumber() {
-        let number = "";
-        while (i < s.length && "0123456789.".includes(s[i])) {
-            number = number + s[i];
-            i = i + 1;
-        }
-        if (number === "." || number.split(".").length > 2) throw new Error("\"" + number + "\" isn't a number.");
-        return Number(number);
-    }
-
-    while (i < s.length) {
-        const ch = s[i];
-        const last = pieces[pieces.length - 1];
-        const afterOperator = last === undefined || (!isValue(last) && last !== ")");
-
-        if ("0123456789.".includes(ch)) {
-            const n = readNumber();
-            if (s[i] === "x" && s[i + 1] !== "^") {
-                pushValueOrOpen(value(0, n, 0));   // 3x is one piece
-                i = i + 1;
-            } else {
-                pushValueOrOpen(value(0, 0, n));
-            }
-        } else if (ch === "x") {
-            pushValueOrOpen(value(0, 1, 0));
-            i = i + 1;
-        } else if (ch === "-" && afterOperator) {
-            // A negative sign, not subtract: -3, 2 * -3, -(1 + 2), -x
-            i = i + 1;
-            if (i < s.length && "0123456789.".includes(s[i])) {
-                const n = readNumber();
-                if (s[i] === "^") {
-                    // -2^2 means -(2^2) = -4, so the minus stays outside the power
-                    pieces.push(value(0, 0, -1), "*", value(0, 0, n));
-                } else if (s[i] === "x" && s[i + 1] !== "^") {
-                    pieces.push(value(0, -n, 0));   // -3x is one piece
-                    i = i + 1;
-                } else {
-                    pieces.push(value(0, 0, -n));
-                }
-            } else if (s[i] === "x" && s[i + 1] !== "^") {
-                pieces.push(value(0, -1, 0));   // -x is one piece
-                i = i + 1;
-            } else {
-                pieces.push(value(0, 0, -1), "*");
-            }
-        } else if (ch === "+" && afterOperator) {
-            i = i + 1;   // a plus sign in front of a number changes nothing
-        } else if (ch === "(") {
-            pushValueOrOpen("(");
-            i = i + 1;
-        } else if ("+-*/^)=".includes(ch)) {
-            pieces.push(ch);
-            i = i + 1;
-        } else {
-            throw new Error("I don't know what \"" + ch + "\" means here. Use numbers, x, + - * / ^ ( ) and =.");
-        }
-    }
-    return pieces;
-}
-
-// Catches typos before solving, with a plain reason.
-function check(pieces) {
-    if (pieces.length === 0) throw new Error("One side is empty. Type something on both sides of the =.");
-    let depth = 0;
-    pieces.forEach(function (piece, i) {
-        if (piece === "(") depth = depth + 1;
-        if (piece === ")") {
-            depth = depth - 1;
-            if (depth < 0) throw new Error("There's a ) without a ( before it.");
-            if (pieces[i - 1] === "(") throw new Error("There's an empty ( ).");
-        }
-        if (!isValue(piece) && "+-*/^".includes(piece)) {
-            const before = pieces[i - 1], after = pieces[i + 1];
-            if (before === undefined || (!isValue(before) && before !== ")")) throw new Error("\"" + show(piece) + "\" needs a number before it.");
-            if (after === undefined || (!isValue(after) && after !== "(")) throw new Error("\"" + show(piece) + "\" needs a number after it.");
+// A legitimate = is never inside parentheses, for anything this solver handles.
+function splitEquals(tokens) {
+    let depth = 0, idx = -1;
+    tokens.forEach(function (tok, k) {
+        if (tok.t === "lp") depth = depth + 1;
+        else if (tok.t === "rp") depth = depth - 1;
+        else if (tok.t === "eq" && depth === 0) {
+            if (idx !== -1) throw new Error("Only one = please.");
+            idx = k;
         }
     });
-    if (depth > 0) throw new Error("A ( never got closed with a ).");
+    return idx;
 }
 
-// ---------- Lesson 5 + 7: exponents (right to left: 2^3^2 = 2^9 = 512; x^2 and (x+b)^2 too) ----------
+// ---------- Parse tokens into an expression tree (+ - lowest, then * /, then ^, then unary -) ----------
 
-function exponents(pieces, start) {
-    let end = start;
-    while (end < pieces.length && pieces[end] !== ")") end = end + 1;
-    let i = pieces.lastIndexOf("^", end - 1);
-    while (i >= start) {
-        const left = pieces[i - 1];
-        const right = pieces[i + 1];
-        if (clean(right.A) !== 0 || clean(right.B) !== 0) throw new Error("x can't be up in the exponent here.");
-        const power = clean(right.C);
-        let answer;
-        if (clean(left.A) !== 0) {
-            if (power !== 1) throw new Error("This solver handles up to x² (quadratics), not higher powers of x.");
-            answer = left;
-        } else if (clean(left.B) !== 0) {
-            if (power === 1) {
-                answer = left;
-            } else if (power === 2) {
-                // (Bx + C)^2 = B²x² + 2BC·x + C²
-                answer = value(left.B * left.B, 2 * left.B * left.C, left.C * left.C);
-            } else {
-                throw new Error("This solver handles up to x² (quadratics), not higher powers of x.");
-            }
-        } else {
-            answer = value(0, 0, Math.pow(left.C, power));
-            if (!isFinite(answer.C)) throw new Error(show(left) + " ^ " + show(right) + " isn't a real number.");
+function parseTokens(tokens) {
+    let p = 0;
+    function peek() { return tokens[p]; }
+    function next() { return tokens[p]; /* placeholder, replaced below */ }
+
+    function isOp(tok, v) { return tok !== undefined && tok.t === "op" && tok.v === v; }
+
+    function parseExpr() {
+        let node = parseTerm();
+        while (isOp(peek(), "+") || isOp(peek(), "-")) {
+            const op = tokens[p].v; p = p + 1;
+            const rhs = parseTerm();
+            node = { k: op === "+" ? "add" : "sub", a: node, b: rhs };
         }
-        pieces.splice(i - 1, 3, answer);
-        const leftText = clean(left.A) === 0 && clean(left.B) === 0 && left.C < 0 ? "(" + show(left) + ")" : wrap(left);
-        addStep(leftText + " ^ " + show(right) + " = " + show(answer), pieces);
-        end = end - 2;
-        i = pieces.lastIndexOf("^", end - 1);
+        return node;
     }
+    function parseTerm() {
+        let node = parseUnary();
+        while (isOp(peek(), "*") || isOp(peek(), "/")) {
+            const op = tokens[p].v; p = p + 1;
+            const rhs = parseUnary();
+            node = { k: op === "*" ? "mul" : "div", a: node, b: rhs };
+        }
+        return node;
+    }
+    function parseUnary() {
+        if (isOp(peek(), "-")) { p = p + 1; return { k: "neg", a: parseUnary() }; }
+        if (isOp(peek(), "+")) { p = p + 1; return parseUnary(); }
+        return parsePow();
+    }
+    function parsePow() {
+        let node = parseAtom();
+        if (isOp(peek(), "^")) {
+            p = p + 1;
+            const rhs = parseUnary();
+            node = { k: "pow", a: node, b: rhs };
+        }
+        return node;
+    }
+    function parseAtom() {
+        const tok = peek();
+        if (!tok) throw new Error("Something's missing. Check for a dangling operator or an empty side.");
+        if (tok.t === "num") { p = p + 1; return { k: "num", v: tok.v }; }
+        if (tok.t === "var") { p = p + 1; return { k: "var", v: tok.v }; }
+        if (tok.t === "func") {
+            p = p + 1;
+            if (!peek() || peek().t !== "lp") throw new Error(tok.v + " needs ( ) right after it.");
+            p = p + 1;
+            const arg = parseExpr();
+            if (!peek() || peek().t !== "rp") throw new Error("A ( never got closed with a ).");
+            p = p + 1;
+            return { k: "func", name: tok.v, a: arg };
+        }
+        if (tok.t === "lp") {
+            p = p + 1;
+            const node = parseExpr();
+            if (!peek() || peek().t !== "rp") throw new Error("A ( never got closed with a ).");
+            p = p + 1;
+            return node;
+        }
+        throw new Error("Something unexpected is here — check for a typo.");
+    }
+
+    const tree = parseExpr();
+    if (p !== tokens.length) throw new Error("There's extra stuff after the expression that doesn't fit.");
+    return tree;
 }
 
-// ---------- Lesson 2 + 7: multiply / divide, left to right (FOIL included, up to x²) ----------
-
-// A value as [C, B, A] (power = array spot), so two can be multiplied like polynomials.
-function polyOf(v) {
-    return [v.C, v.B, v.A];
+function exprToString(node) {
+    if (node.k === "num") return String(node.v);
+    if (node.k === "var") return node.v;
+    if (node.k === "neg") return "-" + exprToString(node.a);
+    if (node.k === "add") return exprToString(node.a) + "+" + exprToString(node.b);
+    if (node.k === "sub") return exprToString(node.a) + "-" + exprToString(node.b);
+    if (node.k === "mul") return exprToString(node.a) + "*" + exprToString(node.b);
+    if (node.k === "div") return exprToString(node.a) + "/" + exprToString(node.b);
+    if (node.k === "pow") return exprToString(node.a) + "^" + exprToString(node.b);
+    return node.name + "(" + exprToString(node.a) + ")";
 }
 
-function fromPoly(poly) {
-    return value(poly[2] || 0, poly[1] || 0, poly[0] || 0);
+// ---------- Polynomial: a list of { coef, powers }, powers like { x: 2, y: 1 } ----------
+
+function negatePoly(poly) {
+    return poly.map(function (t) { return { coef: -t.coef, powers: t.powers }; });
 }
 
-function polyMul(p, q) {
-    const out = new Array(p.length + q.length - 1).fill(0);
-    p.forEach(function (x, i) { q.forEach(function (y, j) { out[i + j] += x * y; }); });
+function termKey(powers) {
+    return Object.keys(powers).filter(function (k) { return powers[k] !== 0; }).sort()
+        .map(function (k) { return k + "^" + powers[k]; }).join(",");
+}
+
+function combineTerms(terms) {
+    const map = {};
+    const order = [];
+    terms.forEach(function (t) {
+        const pruned = {};
+        Object.keys(t.powers).forEach(function (k) { if (t.powers[k] !== 0) pruned[k] = t.powers[k]; });
+        const key = termKey(pruned);
+        if (!(key in map)) { map[key] = { coef: 0, powers: pruned }; order.push(key); }
+        map[key].coef += t.coef;
+    });
+    return order.map(function (key) { return map[key]; }).filter(function (t) { return clean(t.coef) !== 0; });
+}
+
+function degreeOf(powers) {
+    return Object.keys(powers).reduce(function (sum, k) { return sum + powers[k]; }, 0);
+}
+
+function polyMultiply(p1, p2) {
+    const out = [];
+    p1.forEach(function (t1) {
+        p2.forEach(function (t2) {
+            const powers = Object.assign({}, t1.powers);
+            Object.keys(t2.powers).forEach(function (k) { powers[k] = (powers[k] || 0) + t2.powers[k]; });
+            out.push({ coef: t1.coef * t2.coef, powers: powers });
+        });
+    });
+    return combineTerms(out);
+}
+
+function polyWrap(poly) {
+    return poly.length > 1 ? "(" + polyToString(poly) + ")" : polyToString(poly);
+}
+
+// Builds the normalized polynomial for a tree node. Emits a "Multiply it out" step
+// for genuine FOIL-style products (multi-term times multi-term) as a side effect.
+function toPoly(node) {
+    if (node.k === "num") return [{ coef: node.v, powers: {} }];
+    if (node.k === "var") return [{ coef: 1, powers: { [node.v]: 1 } }];
+    if (node.k === "neg") return negatePoly(toPoly(node.a));
+    if (node.k === "add") return combineTerms(toPoly(node.a).concat(toPoly(node.b)));
+    if (node.k === "sub") return combineTerms(toPoly(node.a).concat(negatePoly(toPoly(node.b))));
+    if (node.k === "mul") {
+        const pa = toPoly(node.a), pb = toPoly(node.b);
+        const result = polyMultiply(pa, pb);
+        if (pa.length > 1 && pb.length > 1) {
+            addRaw("Multiply it out (FOIL)", polyWrap(pa) + " × " + polyWrap(pb) + " = " + polyToString(result));
+        }
+        return result;
+    }
+    if (node.k === "div") {
+        const divisor = toPoly(node.b);
+        if (divisor.length > 1 || (divisor.length === 1 && Object.keys(divisor[0].powers).length > 0)) {
+            throw new Error("Dividing by something with a variable in it isn't something this solver does yet.");
+        }
+        const d = divisor.length ? divisor[0].coef : 0;
+        if (d === 0) throw new Error("Can't divide by 0.");
+        return toPoly(node.a).map(function (t) { return { coef: t.coef / d, powers: t.powers }; });
+    }
+    if (node.k === "pow") {
+        const exponentPoly = toPoly(node.b);
+        if (exponentPoly.length > 1 || (exponentPoly.length === 1 && Object.keys(exponentPoly[0].powers).length > 0)) {
+            throw new Error("An exponent with a variable in it isn't something this solver does yet.");
+        }
+        const n = exponentPoly.length ? exponentPoly[0].coef : 0;
+        if (!Number.isInteger(n)) throw new Error("This solver only handles whole-number powers (0, 1, 2, 3...).");
+        const base = toPoly(node.a);
+        const baseIsConstant = base.length === 0 || (base.length === 1 && Object.keys(base[0].powers).length === 0);
+        if (baseIsConstant) {
+            // A plain number to any whole-number power: no expansion, no size cap needed.
+            const baseVal = base.length ? base[0].coef : 0;
+            if (n < 0 && baseVal === 0) throw new Error("Can't raise 0 to a negative power.");
+            const result = Math.pow(baseVal, n);
+            if (!isFinite(result)) throw new Error(baseVal + " ^ " + n + " isn't a real number.");
+            return [{ coef: result, powers: {} }];
+        }
+        if (n < 0) throw new Error("A negative power on something with a variable in it isn't something this solver does.");
+        if (n > 6) throw new Error("That power is higher than this solver handles for an expression with a variable in it.");
+        let result = [{ coef: 1, powers: {} }];
+        for (let k = 0; k < n; k++) result = polyMultiply(result, base);
+        return result;
+    }
+    // func (sin/cos/tan/sqrt/log/ln): treated as one atomic piece, so "2sin(x) + 3sin(x)"
+    // combines to "5sin(x)", but solving trig equations isn't something this does yet.
+    const key = node.name + "(" + exprToString(node.a) + ")";
+    return [{ coef: 1, powers: { [key]: 1 } }];
+}
+
+function polyVars(poly) {
+    const set = {};
+    poly.forEach(function (t) { Object.keys(t.powers).forEach(function (k) { if (!k.includes("(")) set[k] = true; }); });
+    return Object.keys(set).sort();
+}
+
+function coefText(coef) {
+    const c = clean(coef);
+    if (Number.isInteger(c)) return String(c);
+    const f = asFraction(c);
+    return f || String(c);
+}
+
+function termToString(t) {
+    const coef = clean(t.coef);
+    const varKeys = Object.keys(t.powers).filter(function (k) { return t.powers[k] !== 0; })
+        .sort(function (a, b) { return t.powers[b] - t.powers[a] || (a < b ? -1 : 1); });
+    if (varKeys.length === 0) return coefText(coef);
+    const varText = varKeys.map(function (k) {
+        const p = t.powers[k];
+        if (p === 1) return k;
+        if (p === 2) return k + "²";
+        if (p === 3) return k + "³";
+        return k + "^" + p;
+    }).join("");
+    if (coef === 1) return varText;
+    if (coef === -1) return "-" + varText;
+    const fraction = asFraction(coef);
+    return (fraction ? "(" + fraction + ")" : String(coef)) + varText;
+}
+
+function sortedTerms(poly) {
+    return poly.slice().sort(function (t1, t2) {
+        const d = degreeOf(t2.powers) - degreeOf(t1.powers);
+        if (d !== 0) return d;
+        const k1 = termKey(t1.powers), k2 = termKey(t2.powers);
+        return k1 < k2 ? -1 : k1 > k2 ? 1 : 0;
+    });
+}
+
+function polyToString(poly) {
+    const terms = sortedTerms(poly);
+    if (terms.length === 0) return "0";
+    let out = termToString(terms[0]);
+    for (let i = 1; i < terms.length; i++) {
+        const text = termToString(terms[i]);
+        out += text.charAt(0) === "-" ? " - " + text.slice(1) : " + " + text;
+    }
     return out;
 }
 
-function multiplyDivide(pieces, start) {
-    let i = start;
-    while (i < pieces.length && pieces[i] !== ")") {
-        const op = pieces[i];
-        if (op === "*" || op === "/") {
-            const left = pieces[i - 1];
-            const right = pieces[i + 1];
-            let answer;
-            if (op === "*") {
-                const product = polyMul(polyOf(left), polyOf(right));
-                for (let power = 3; power < product.length; power++) {
-                    if (clean(product[power]) !== 0) throw new Error("That multiplies out past x². This solver handles up to x² (quadratics).");
-                }
-                answer = fromPoly(product);
-            } else {
-                if (clean(right.A) !== 0 || clean(right.B) !== 0) throw new Error("Dividing by x (or x²) isn't something this solver does.");
-                if (clean(right.C) === 0) throw new Error("Can't divide by 0: " + show(left) + " ÷ 0 has no answer.");
-                answer = value(left.A / right.C, left.B / right.C, left.C / right.C);
-            }
-            pieces.splice(i - 1, 3, answer);
-            addStep(wrap(left) + " " + show(op) + " " + wrap(right) + " = " + show(answer), pieces);
-        } else {
-            i = i + 1;
-        }
-    }
+// ---------- Task detection: read the instruction sentence, or infer from the equation ----------
+
+function detectTask(instructionText, vars) {
+    if (/slope/.test(instructionText) && /y-?\s*intercept/.test(instructionText)) return { type: "slope-intercept" };
+    const solveFor = instructionText.match(/solve for ([a-z])\b/);
+    if (solveFor) return { type: "solve", variable: solveFor[1] };
+    if (vars.length === 0) return { type: "simplify" };
+    if (vars.length === 1) return { type: "solve", variable: vars[0] };
+    return { type: "ambiguous", vars: vars };
 }
 
-// ---------- Lesson 3: add / subtract, left to right ----------
-
-function addSubtract(pieces, start) {
-    let i = start;
-    while (i < pieces.length && pieces[i] !== ")") {
-        const op = pieces[i];
-        if (op === "+" || op === "-") {
-            const left = pieces[i - 1];
-            const right = pieces[i + 1];
-            const sign = op === "+" ? 1 : -1;
-            const answer = value(left.A + sign * right.A, left.B + sign * right.B, left.C + sign * right.C);
-            pieces.splice(i - 1, 3, answer);
-            // Same-degree terms actually combined? 2x + 3 has nothing to combine
-            // (no shared degree is nonzero on both sides), so it isn't a step.
-            const combined = (clean(left.A) !== 0 && clean(right.A) !== 0)
-                || (clean(left.B) !== 0 && clean(right.B) !== 0)
-                || (clean(left.C) !== 0 && clean(right.C) !== 0);
-            if (combined) addStep(wrap(left) + " " + op + " " + wrap(right) + " = " + show(answer), pieces);
-        } else {
-            i = i + 1;
-        }
-    }
-}
-
-// ---------- Lesson 4: parentheses, innermost first ----------
-
-function parentheses(pieces) {
-    let close = pieces.indexOf(")");
-    while (close !== -1) {
-        const open = pieces.lastIndexOf("(", close);
-        exponents(pieces, open + 1);
-        multiplyDivide(pieces, open + 1);
-        addSubtract(pieces, open + 1);
-        pieces.splice(open, 3, pieces[open + 1]);
-        addStep("Drop the ( )", pieces);
-        close = pieces.indexOf(")");
-    }
-}
-
-// One whole side, in PEMDAS order. Returns its single value.
-function simplify(pieces) {
-    parentheses(pieces);
-    exponents(pieces, 0);
-    multiplyDivide(pieces, 0);
-    addSubtract(pieces, 0);
-    return pieces[0];
-}
-
-// ---------- Lesson 7: quadratic equations (Ax² + Bx + C = 0, A != 0) ----------
+// ---------- Quadratic equations: Av^2 + Bv + C = 0, A != 0 (v is whichever variable) ----------
 
 function gcdPair(x, y) {
     x = Math.abs(Math.round(x));
@@ -306,7 +380,6 @@ function gcdPair(x, y) {
     return x || 1;
 }
 
-// Every whole-number pair that multiplies to n (n != 0), both signs: 6 -> [1,6],[-1,-6],[2,3],[-2,-3]
 function factorPairsOf(n) {
     const pairs = [];
     const a = Math.abs(n);
@@ -319,19 +392,17 @@ function factorPairsOf(n) {
     return pairs;
 }
 
-// p·x + q as "(2x + 5)" or "(x - 3)"
-function factorText(p, q) {
-    return "(" + show(value(0, p, q)) + ")";
+function factorText(p, q, v) {
+    return "(" + termToString({ coef: p, powers: { [v]: 1 } }) + (q >= 0 ? " + " + clean(q) : " - " + clean(-q)) + ")";
 }
 
-// x = <number>, plus "(= fraction)" when it isn't whole.
-function rootText(x) {
+function rootText(v, x) {
     x = clean(x);
     const fraction = asFraction(x);
-    return "x = " + x + (fraction ? "  (= " + fraction + ")" : "");
+    return v + " = " + x + (fraction ? "  (= " + fraction + ")" : "");
 }
 
-function solveQuadraticZero(A, B, C) {
+function solveQuadraticZero(A, B, C, v) {
     const whole = Number.isInteger(A) && Number.isInteger(B) && Number.isInteger(C);
     if (whole) {
         let gcf = gcdPair(gcdPair(A, B), C) || 1;
@@ -340,12 +411,11 @@ function solveQuadraticZero(A, B, C) {
         const front = gcf === 1 ? "" : gcf === -1 ? "-" : String(gcf);
 
         if (c2 === 0) {
-            // gcf·x·(a2·x + b2) = 0
-            addRaw("Factor out x", front + "x" + factorText(a2, b2) + " = 0");
+            addRaw("Factor out " + v, front + v + factorText(a2, b2, v) + " = 0");
             const x2 = clean(-b2 / a2);
-            addRaw("Set x = 0", "x = 0");
-            addRaw("Set " + factorText(a2, b2) + " = 0", rootText(x2));
-            return x2 === 0 ? "One answer: x = 0." : "x = 0  or  " + rootText(x2);
+            addRaw("Set " + v + " = 0", v + " = 0");
+            addRaw("Set " + factorText(a2, b2, v) + " = 0", rootText(v, x2));
+            return x2 === 0 ? "One answer: " + v + " = 0." : v + " = 0  or  " + rootText(v, x2);
         }
 
         const pair = factorPairsOf(a2 * c2).find(function (pr) { return pr[0] + pr[1] === b2; });
@@ -353,16 +423,15 @@ function solveQuadraticZero(A, B, C) {
             const m = pair[0], n = pair[1];
             const g1 = gcdPair(a2, m);
             const p = a2 / g1, q = m / g1, k = n / p;
-            addRaw("Factor it (AC method)", front + factorText(p, q) + factorText(g1, k) + " = 0");
+            addRaw("Factor it (AC method)", front + factorText(p, q, v) + factorText(g1, k, v) + " = 0");
             const x1 = clean(-q / p), x2 = clean(-k / g1);
-            addRaw("Set " + factorText(p, q) + " = 0", rootText(x1));
-            addRaw("Set " + factorText(g1, k) + " = 0", rootText(x2));
-            return x1 === x2 ? "One answer: " + rootText(x1) + "." : rootText(x1) + "  or  " + rootText(x2);
+            addRaw("Set " + factorText(p, q, v) + " = 0", rootText(v, x1));
+            addRaw("Set " + factorText(g1, k, v) + " = 0", rootText(v, x2));
+            return x1 === x2 ? "One answer: " + rootText(v, x1) + "." : rootText(v, x1) + "  or  " + rootText(v, x2);
         }
         addRaw("Try to factor", "No whole-number pair works");
     }
 
-    // Fall back: the quadratic formula.
     const disc = clean(B * B - 4 * A * C);
     addRaw("Discriminant: b² - 4ac", clean(B) + "² - 4(" + clean(A) + ")(" + clean(C) + ") = " + disc);
     if (disc < 0) {
@@ -372,53 +441,105 @@ function solveQuadraticZero(A, B, C) {
     const root = Math.sqrt(disc);
     const rootIsWhole = Number.isInteger(root);
     const rootShown = rootIsWhole ? String(root) : "√" + disc;
-    addRaw("x = (-b ± √discriminant) / 2a", "x = (" + -clean(B) + " ± " + rootShown + ") / " + clean(2 * A));
+    addRaw(v + " = (-b ± √discriminant) / 2a", v + " = (" + -clean(B) + " ± " + rootShown + ") / " + clean(2 * A));
     const x1 = clean((-B + root) / (2 * A)), x2 = clean((-B - root) / (2 * A));
     if (disc === 0) {
-        addRaw("Answer", rootText(x1));
-        return "One answer: " + rootText(x1) + ".";
+        addRaw("Answer", rootText(v, x1));
+        return "One answer: " + rootText(v, x1) + ".";
     }
-    addRaw("Do + and - separately" + (rootIsWhole ? "" : " (as decimals)"), rootText(x1) + "  or  " + rootText(x2));
-    const exactText = rootIsWhole ? "" : "  (exact: x = (" + -clean(B) + " ± √" + disc + ") / " + clean(2 * A) + ")";
-    return rootText(x1) + "  or  " + rootText(x2) + exactText;
+    addRaw("Do + and - separately" + (rootIsWhole ? "" : " (as decimals)"), rootText(v, x1) + "  or  " + rootText(v, x2));
+    const exactText = rootIsWhole ? "" : "  (exact: " + v + " = (" + -clean(B) + " ± √" + disc + ") / " + clean(2 * A) + ")";
+    return rootText(v, x1) + "  or  " + rootText(v, x2) + exactText;
 }
 
-function solveEquation(left, right) {
-    addRaw("Both sides simplified", show(left) + " = " + show(right));
+// ---------- "Solve for <v>" (any number of other variables, v to the 1st or 2nd power) ----------
 
-    const A = clean(left.A - right.A);
-    if (A !== 0) {
-        const B = clean(left.B - right.B), C = clean(left.C - right.C);
-        const rightIsZero = clean(right.A) === 0 && clean(right.B) === 0 && clean(right.C) === 0;
-        if (!rightIsZero) addRaw("Move everything to one side (subtract the right side)", show(value(A, B, C)) + " = 0");
-        return solveQuadraticZero(A, B, C);
+function solveForVariable(leftPoly, rightPoly, v) {
+    const hadV = leftPoly.concat(rightPoly).some(function (t) { return t.powers[v]; });
+    if (!hadV) return "There's no \"" + v + "\" in this equation to solve for.";
+
+    const diff = combineTerms(leftPoly.concat(negatePoly(rightPoly)));
+    const degreesSeen = {};
+    diff.forEach(function (t) { if (t.powers[v]) degreesSeen[t.powers[v]] = true; });
+    const degrees = Object.keys(degreesSeen).map(Number);
+    const maxDeg = degrees.length ? Math.max.apply(null, degrees) : 0;
+
+    if (maxDeg === 0) {
+        // The v's cancelled out entirely.
+        addRaw("The " + v + "'s cancelled", "0 = " + polyToString(diff));
+        if (polyVars(diff).length === 0) {
+            const c = clean(diff.length ? diff[0].coef : 0);
+            return c === 0 ? "True for every " + v + ": any number works." : "That's false, so there's no solution.";
+        }
+        return "After " + v + " cancels, this is left: 0 = " + polyToString(diff) + ".";
+    }
+    if (maxDeg >= 3) return "This solver handles up to " + v + "² (quadratic), not " + v + "^" + maxDeg + ".";
+
+    const crossTerm = diff.find(function (t) {
+        if (!t.powers[v]) return false;
+        return Object.keys(t.powers).some(function (k) { return k !== v && t.powers[k]; });
+    });
+    if (crossTerm) {
+        const other = Object.keys(crossTerm.powers).find(function (k) { return k !== v; });
+        return "This solver doesn't handle a term where " + v + " multiplies " + other + " together.";
     }
 
-    // ---- Linear: a·x = b, same moves as before ----
-    const a = clean(left.B - right.B);
-    const b = clean(right.C - left.C);
-    if (clean(right.B) !== 0) {
-        addRaw((right.B < 0 ? "Add " + show(value(0, -right.B, 0)) + " to" : "Subtract " + show(value(0, right.B, 0)) + " from") + " both sides",
-            show(value(0, a, left.C)) + " = " + show(value(0, 0, right.C)));
+    addRaw("Move everything to one side", polyToString(diff) + " = 0");
+
+    if (maxDeg === 2) {
+        const A = diff.filter(function (t) { return t.powers[v] === 2; }).reduce(function (s, t) { return s + t.coef; }, 0);
+        const B = diff.filter(function (t) { return t.powers[v] === 1; }).reduce(function (s, t) { return s + t.coef; }, 0);
+        const C = diff.filter(function (t) { return !t.powers[v]; }).reduce(function (s, t) { return s + t.coef; }, 0);
+        return solveQuadraticZero(A, B, C, v);
     }
-    if (clean(left.C) !== 0) {
-        addRaw((left.C < 0 ? "Add " + clean(-left.C) + " to" : "Subtract " + clean(left.C) + " from") + " both sides",
-            show(value(0, a, 0)) + " = " + clean(b));
+
+    const coefV = diff.filter(function (t) { return t.powers[v] === 1; }).reduce(function (s, t) { return s + t.coef; }, 0);
+    const rest = diff.filter(function (t) { return !t.powers[v]; });
+    const restNeg = negatePoly(rest);
+    const vTermText = termToString({ coef: coefV, powers: { [v]: 1 } });
+    addRaw("Move everything except " + v + " to the other side", vTermText + " = " + polyToString(restNeg));
+    const solved = restNeg.map(function (t) { return { coef: t.coef / coefV, powers: t.powers }; });
+    if (clean(coefV) !== 1) addRaw("Divide both sides by " + clean(coefV), v + " = " + polyToString(solved));
+    const finalText = v + " = " + polyToString(solved);
+    addRaw("Answer", finalText);
+    return finalText;
+}
+
+// ---------- "Find the slope and y-intercept" (a line, solved for y) ----------
+
+function solveSlopeIntercept(leftPoly, rightPoly, vars) {
+    if (!vars.includes("y")) return "I don't see a \"y\" in this equation, so there's no slope/y-intercept to find.";
+    const diff = combineTerms(leftPoly.concat(negatePoly(rightPoly)));
+    if (diff.some(function (t) { return t.powers.y >= 2; })) {
+        return "This only works for a straight line (y to the 1st power), not y².";
     }
-    if (clean(a) === 0) {
-        addRaw("The x's cancelled", "0 = " + clean(b));
-        return clean(b) === 0 ? "True for every x: any number works." : "That's false, so there's no solution.";
-    }
-    const x = b / a;
-    if (clean(a) !== 1) addRaw("Divide both sides by " + clean(a), "x = " + clean(b) + " ÷ " + clean(a));
-    const fraction = asFraction(clean(x));
-    addRaw("Answer", "x = " + clean(x) + (fraction ? "  (= " + fraction + ")" : ""));
-    return "x = " + clean(x) + (fraction ? " = " + fraction : "") + ". Check: both sides come out to " + clean(left.B * x + left.C) + ".";
+    const cross = diff.find(function (t) {
+        return t.powers.y === 1 && Object.keys(t.powers).some(function (k) { return k !== "y" && t.powers[k]; });
+    });
+    if (cross) return "This solver doesn't handle a term where y multiplies another letter.";
+
+    addRaw("Move everything to one side", polyToString(diff) + " = 0");
+    const coefY = diff.filter(function (t) { return t.powers.y === 1; }).reduce(function (s, t) { return s + t.coef; }, 0);
+    const rest = diff.filter(function (t) { return !t.powers.y; });
+    const restNeg = negatePoly(rest);
+    addRaw("Move everything except y to the other side", termToString({ coef: coefY, powers: { y: 1 } }) + " = " + polyToString(restNeg));
+    const solved = restNeg.map(function (t) { return { coef: t.coef / coefY, powers: t.powers }; });
+    if (clean(coefY) !== 1) addRaw("Divide both sides by " + clean(coefY), "y = " + polyToString(solved));
+    addRaw("Slope-intercept form", "y = " + polyToString(solved));
+
+    const xTerm = solved.find(function (t) { return t.powers.x === 1 && Object.keys(t.powers).length === 1; });
+    const constTerm = solved.find(function (t) { return Object.keys(t.powers).length === 0; });
+    const slope = clean(xTerm ? xTerm.coef : 0);
+    const intercept = clean(constTerm ? constTerm.coef : 0);
+    const slopeFraction = asFraction(slope), interceptFraction = asFraction(intercept);
+    addRaw("Slope (the x coefficient)", String(slope) + (slopeFraction ? "  (= " + slopeFraction + ")" : ""));
+    addRaw("y-intercept (the constant — point (0, " + intercept + "))", String(intercept) + (interceptFraction ? "  (= " + interceptFraction + ")" : ""));
+    return "Slope = " + slope + (slopeFraction ? " (" + slopeFraction + ")" : "")
+        + ",  y-intercept = " + intercept + (interceptFraction ? " (" + interceptFraction + ")" : "")
+        + "  →  y = " + polyToString(solved);
 }
 
 // ---------- Showing the steps ----------
-
-let sideLabel = "";   // "(left side)" / "(right side)" while solving an equation
 
 function addRaw(label, math) {
     const li = document.createElement("li");
@@ -438,8 +559,56 @@ function addRaw(label, math) {
     document.getElementById("steps").appendChild(li);
 }
 
-function addStep(label, pieces) {
-    addRaw(label + (sideLabel ? "  " + sideLabel : ""), showAll(pieces));
+function runSolver(rawText) {
+    const split = splitProblem(rawText);
+    const mathText = split.mathText, instructionText = split.instructionText;
+
+    const normalized = mathText.toLowerCase()
+        .replace(/[×·]/g, "*").replace(/÷/g, "/").replace(/[−–]/g, "-")
+        .replace(/²/g, "^2").replace(/³/g, "^3").replace(/√/g, "sqrt")
+        .replace(/\s+/g, "").replace(/[.!?]+$/, "");
+
+    if (!/[0-9a-z]/.test(normalized)) {
+        throw new Error("I couldn't find a math expression in that — paste the actual equation or expression, like 6x - 9y = 54.");
+    }
+
+    const tokens = insertImplicitMul(tokenizeMath(normalized));
+    const eqIdx = splitEquals(tokens);
+
+    if (eqIdx === -1) {
+        const tree = parseTokens(tokens);
+        addRaw("The expression", mathText);
+        const poly = toPoly(tree);
+        const hasVar = polyVars(poly).length > 0;
+        if (hasVar) {
+            addRaw("Simplified", polyToString(poly));
+            return "= " + polyToString(poly) + "  (simplified)";
+        }
+        const n = clean(poly.length ? poly[0].coef : 0);
+        const fraction = asFraction(n);
+        addRaw("Simplified", String(n) + (fraction ? "  (= " + fraction + ")" : ""));
+        return "= " + n + (fraction ? " = " + fraction : "");
+    }
+
+    const leftTokens = tokens.slice(0, eqIdx), rightTokens = tokens.slice(eqIdx + 1);
+    if (leftTokens.length === 0 || rightTokens.length === 0) throw new Error("One side of the = is empty.");
+    addRaw("The equation", mathText);
+    const leftPoly = toPoly(parseTokens(leftTokens)), rightPoly = toPoly(parseTokens(rightTokens));
+    addRaw("Both sides, simplified", polyToString(leftPoly) + " = " + polyToString(rightPoly));
+
+    const vars = polyVars(combineTerms(leftPoly.concat(rightPoly)));
+    const task = detectTask(instructionText, vars);
+
+    if (task.type === "simplify") {
+        const l = leftPoly.length ? leftPoly[0].coef : 0, r = rightPoly.length ? rightPoly[0].coef : 0;
+        return clean(l) === clean(r) ? "True: both sides are " + clean(l) + "." : "False: " + clean(l) + " isn't " + clean(r) + ".";
+    }
+    if (task.type === "ambiguous") {
+        return "This has more than one letter (" + task.vars.join(", ") + ") and I'm not sure what you want. "
+            + "Try adding a line like \"solve for " + task.vars[0] + "\" or \"find the slope and y-intercept.\"";
+    }
+    if (task.type === "slope-intercept") return solveSlopeIntercept(leftPoly, rightPoly, vars);
+    return solveForVariable(leftPoly, rightPoly, task.variable);
 }
 
 function showPieces(event) {
@@ -450,37 +619,9 @@ function showPieces(event) {
     document.getElementById("steps").replaceChildren();
     error.textContent = "";
     plain.textContent = "";
-    sideLabel = "";
 
     try {
-        const pieces = tokenize(text);
-        const equals = pieces.filter(function (piece) { return piece === "="; }).length;
-        if (equals > 1) throw new Error("Only one = please.");
-        if (equals === 0) {
-            check(pieces);
-            addStep("The pieces", pieces);
-            const answer = simplify(pieces);
-            const hasX = clean(answer.A) !== 0 || clean(answer.B) !== 0;
-            const fraction = hasX ? null : asFraction(clean(answer.C));
-            plain.textContent = "= " + show(answer) + (fraction ? " = " + fraction : "") + (hasX ? "  (simplified)" : "");
-            return;
-        }
-        const at = pieces.indexOf("=");
-        const left = pieces.slice(0, at), right = pieces.slice(at + 1);
-        check(left);
-        check(right);
-        addRaw("The pieces", showAll(left) + " = " + showAll(right));
-        const hasX = pieces.some(function (piece) { return isValue(piece) && (piece.A !== 0 || piece.B !== 0); });
-        sideLabel = "(left side)";
-        const l = simplify(left);
-        sideLabel = "(right side)";
-        const r = simplify(right);
-        sideLabel = "";
-        if (!hasX) {
-            plain.textContent = clean(l.C) === clean(r.C) ? "True: both sides are " + show(l) + "." : "False: " + show(l) + " isn't " + show(r) + ".";
-            return;
-        }
-        plain.textContent = solveEquation(l, r);
+        plain.textContent = runSolver(text);
     } catch (problem) {
         error.textContent = problem.message;
     }
